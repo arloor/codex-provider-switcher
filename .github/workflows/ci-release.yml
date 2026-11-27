@@ -1,0 +1,286 @@
+name: CI & Semantic Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Resolve SemVer & Release Plan
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+      need_create_tag: ${{ steps.meta.outputs.need_create_tag }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Evaluate version and release path
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(p['version'] for p in d['packages'] if p['name']=='codex-provider-switcher'))")
+          tag="v${version}"
+          sha=$(git rev-parse --short=8 HEAD)
+          is_prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          should_release="false"
+          need_create_tag="false"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            # Path B: manual push of v* tag — strictly verify tag == v<Cargo.toml version> and release does not exist
+            if [[ "${GITHUB_REF_NAME}" != "${tag}" ]]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version (${tag})"
+              exit 1
+            fi
+            if gh release view "${tag}" >/dev/null 2>&1; then
+              echo "::error::GitHub Release ${tag} already exists; immutable releases cannot be overwritten"
+              exit 1
+            fi
+            should_release="true"
+            need_create_tag="false"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            # Path A: push to main — auto-tag & release if v<version> does not exist yet
+            if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+              echo "Tag ${tag} already exists; running CI checks only."
+              should_release="false"
+            else
+              if gh release view "${tag}" >/dev/null 2>&1; then
+                echo "::error::GitHub Release ${tag} already exists without matching local tag"
+                exit 1
+              fi
+              echo "New version ${tag} detected on main; will build, tag, and release."
+              should_release="true"
+              need_create_tag="true"
+            fi
+          fi
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "sha=${sha}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "should_release=${should_release}"
+            echo "need_create_tag=${need_create_tag}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: version=${version} tag=${tag} sha=${sha} prerelease=${is_prerelease} should_release=${should_release} need_create_tag=${need_create_tag}"
+
+  check:
+    name: Check & Test (${{ matrix.name }})
+    needs: [plan]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+          - name: macOS arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check
+        run: cargo check --all-targets
+
+      - name: Cargo test
+        run: cargo test --verbose
+
+  build-windows:
+    name: Build Windows Release (x64)
+    needs: [plan, check]
+    if: needs.plan.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $found = $false
+          foreach ($p in @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )) {
+            if (Test-Path $p) { $found = $true; break }
+          }
+          if (-not $found -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Windows portable zip and installer
+        shell: pwsh
+        env:
+          APP_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          APP_GIT_SHA: ${{ needs.plan.outputs.sha }}
+          APP_GIT_DIRTY: "false"
+        run: |
+          .\scripts\build-windows.ps1 -ExpectedVersion "${{ needs.plan.outputs.version }}"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/CodexProviderSwitcher-Setup-${{ needs.plan.outputs.version }}-x64.exe
+            dist/codex-provider-switcher-${{ needs.plan.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Release (${{ matrix.arch }})
+    needs: [plan, check]
+    if: needs.plan.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: x64
+            target: x86_64-apple-darwin
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Build macOS .app, .zip, and .dmg
+        env:
+          APP_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          APP_GIT_SHA: ${{ needs.plan.outputs.sha }}
+          APP_GIT_DIRTY: "false"
+        run: |
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh "${{ matrix.target }}" "${{ matrix.arch }}" "${{ needs.plan.outputs.version }}"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: |
+            dist/CodexProviderSwitcher-${{ needs.plan.outputs.version }}-macos-${{ matrix.arch }}.dmg
+            dist/CodexProviderSwitcher-${{ needs.plan.outputs.version }}-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Tag & Publish GitHub Release
+    needs: [plan, check, build-windows, build-macos]
+    if: needs.plan.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-staging
+
+      - name: Collect artifacts and generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find dist-staging -type f -exec cp {} dist/ \;
+          (
+            cd dist
+            sha256sum * | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          )
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Create and push annotated tag (main auto-tag path)
+        if: needs.plan.outputs.need_create_tag == 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ needs.plan.outputs.tag }}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+            echo "::error::Tag ${tag} was created concurrently; aborting."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${tag}" -m "Release ${tag}" "${GITHUB_SHA}"
+          git push origin "${tag}"
+
+      - name: Publish immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ needs.plan.outputs.tag }}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "::error::GitHub Release ${tag} already exists; refusing to overwrite."
+            exit 1
+          fi
+
+          args=(
+            release create "${tag}"
+            dist/*
+            --title "Codex Provider Switcher ${tag}"
+            --generate-notes
+          )
+          if [[ "${{ needs.plan.outputs.is_prerelease }}" == "true" ]]; then
+            args+=(--prerelease)
+          else
+            args+=(--latest)
+          fi
+          gh "${args[@]}"
