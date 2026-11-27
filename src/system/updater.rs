@@ -1,11 +1,12 @@
+use crate::settings::app_data_dir;
 use crate::version::{BASE_VERSION, GITHUB_REPO};
 use anyhow::{Context, Result, ensure};
 use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tempfile::TempPath;
 use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone)]
@@ -23,7 +24,7 @@ pub enum UpdateCheckResult {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum UpdateState {
     Idle,
     Checking,
@@ -40,7 +41,7 @@ pub enum UpdateState {
     Ready {
         version: String,
         #[allow(dead_code)]
-        installer: TempPath,
+        installer_path: PathBuf,
     },
     Failed(String),
 }
@@ -166,12 +167,51 @@ pub async fn check_for_updates_against(current_version: &str) -> Result<UpdateCh
     })
 }
 
+fn updates_dir() -> PathBuf {
+    app_data_dir().join("updates")
+}
+
+/// Remove previously downloaded update installers left over from earlier sessions.
+/// Safe to call at startup; files still locked by an active installer are skipped silently.
+pub fn cleanup_stale_installers() {
+    let dir = updates_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn is_valid_sha256_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 pub async fn download_and_verify(
     asset_name: &str,
     asset_url: &str,
     expected_size: u64,
-    expected_sha256: Option<&str>,
-) -> Result<TempPath> {
+    expected_sha256: &str,
+) -> Result<PathBuf> {
+    let expected_hex = expected_sha256.trim();
+    ensure!(
+        is_valid_sha256_hex(expected_hex),
+        "发布缺少有效的 SHA-256 校验值，已中止自动安装，请前往 Release 页面手动核验下载"
+    );
+
+    let safe_name = Path::new(asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .context("更新包文件名无效")?;
+
+    let dir = updates_dir();
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("创建更新包目录失败: {}", dir.display()))?;
+
     let client = build_client()?;
     let mut response = client
         .get(asset_url)
@@ -181,16 +221,10 @@ pub async fn download_and_verify(
         .error_for_status()
         .context("下载更新包返回错误状态")?;
 
-    let suffix = Path::new(asset_name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
-
     let temp = tempfile::Builder::new()
-        .prefix("CodexProviderSwitcher-Update-")
-        .suffix(&suffix)
-        .tempfile()
+        .prefix("download-")
+        .suffix(".part")
+        .tempfile_in(&dir)
         .context("创建临时文件失败")?;
     let (std_file, temp_path) = temp.into_parts();
     let mut file = tokio::fs::File::from_std(std_file);
@@ -206,20 +240,24 @@ pub async fn download_and_verify(
         file.write_all(&chunk).await?;
     }
     file.flush().await?;
+    drop(file);
 
     if expected_size > 0 {
         ensure!(received == expected_size, "下载文件大小不匹配");
     }
-    if let Some(expected_hex) = expected_sha256 {
-        ensure!(expected_hex.len() == 64, "SHA-256 校验值格式无效");
-        let actual = format!("{:x}", hasher.finalize());
-        ensure!(
-            actual.eq_ignore_ascii_case(expected_hex),
-            "安装包 SHA-256 校验失败，请重试"
-        );
-    }
+    let actual = format!("{:x}", hasher.finalize());
+    ensure!(
+        actual.eq_ignore_ascii_case(expected_hex),
+        "安装包 SHA-256 校验失败，请重试"
+    );
 
-    Ok(temp_path)
+    let final_path = dir.join(safe_name);
+    temp_path
+        .persist(&final_path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("保存更新安装包失败: {}", final_path.display()))?;
+
+    Ok(final_path)
 }
 
 pub fn launch_installer(path: &Path) -> Result<()> {
@@ -278,7 +316,7 @@ fn parse_sha256sums(content: &str, file_name: &str) -> Option<String> {
             continue;
         };
         let clean_name = name.trim_start_matches('*');
-        if clean_name == file_name && hash.len() == 64 {
+        if clean_name == file_name && is_valid_sha256_hex(hash) {
             return Some(hash.to_string());
         }
     }
@@ -298,5 +336,12 @@ mod tests {
             Some(hash.as_str())
         );
         assert_eq!(parse_sha256sums(&text, "other.exe"), None);
+
+        let invalid_hash = "z".repeat(64);
+        let bad_text = format!("{invalid_hash}  CodexProviderSwitcher-Setup-0.2.0-x64.exe\n");
+        assert_eq!(
+            parse_sha256sums(&bad_text, "CodexProviderSwitcher-Setup-0.2.0-x64.exe"),
+            None
+        );
     }
 }

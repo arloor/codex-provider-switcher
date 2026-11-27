@@ -51,6 +51,7 @@ pub struct SettingsView {
     pub snapshot: CodexConfigSnapshot,
     pub settings: AppSettings,
     pub env_is_set: bool,
+    last_synced_env_value: String,
     pub grok_catalog: GrokCatalog,
     pub catalog_loading: bool,
     pub catalog_error: Option<String>,
@@ -101,11 +102,11 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder("输入 Grok Provider API Key（保存到系统用户环境变量）")
                 .masked(true)
-                .default_value(env_val_str)
+                .default_value(env_val_str.clone())
         });
         let base_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://us.arloor.dev:8443/v1")
+                .placeholder("https://your-grok-gateway.example.com/v1")
                 .default_value(base_url_val)
         });
         let grok_model_input = cx.new(|cx| {
@@ -118,6 +119,7 @@ impl SettingsView {
             snapshot,
             settings,
             env_is_set,
+            last_synced_env_value: env_val_str,
             grok_catalog,
             catalog_loading,
             catalog_error,
@@ -141,34 +143,77 @@ impl SettingsView {
         env_value: Option<String>,
         busy_label: Option<String>,
         notice: Option<NoticeBanner>,
+        force_reset_inputs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prev_settings = self.settings.clone();
+        let prev_env_val = self.last_synced_env_value.clone();
+        let next_env_val = env_value.unwrap_or_default();
+
         self.snapshot = snapshot;
         self.settings = settings.clone();
-        self.env_is_set = env_value
-            .as_deref()
-            .is_some_and(|v| !v.trim().is_empty());
-        self.selected_effort = settings.grok_reasoning_effort.clone();
+        self.env_is_set = !next_env_val.trim().is_empty();
+        self.last_synced_env_value = next_env_val.clone();
         self.busy_label = busy_label;
         if notice.is_some() {
             self.notice = notice;
         }
-        self.env_key_input.update(cx, |input, cx| {
-            input.set_value(settings.grok_env_key.clone(), window, cx);
-        });
-        if let Some(val) = env_value {
-            self.env_value_input.update(cx, |input, cx| {
-                input.set_value(val, window, cx);
+
+        if force_reset_inputs || self.selected_effort == prev_settings.grok_reasoning_effort {
+            self.selected_effort = settings.grok_reasoning_effort.clone();
+        }
+
+        Self::sync_input_if_clean(
+            &self.env_key_input,
+            &prev_settings.grok_env_key,
+            &settings.grok_env_key,
+            force_reset_inputs,
+            window,
+            cx,
+        );
+        Self::sync_input_if_clean(
+            &self.env_value_input,
+            &prev_env_val,
+            &next_env_val,
+            force_reset_inputs,
+            window,
+            cx,
+        );
+        Self::sync_input_if_clean(
+            &self.base_url_input,
+            &prev_settings.grok_base_url,
+            &settings.grok_base_url,
+            force_reset_inputs,
+            window,
+            cx,
+        );
+        Self::sync_input_if_clean(
+            &self.grok_model_input,
+            &prev_settings.grok_model,
+            &settings.grok_model,
+            force_reset_inputs,
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn sync_input_if_clean(
+        input: &Entity<InputState>,
+        prev_synced: &str,
+        next_val: &str,
+        force_reset: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = input.read(cx).value().to_string();
+        if (force_reset || current == prev_synced) && current != next_val {
+            let owned = next_val.to_string();
+            input.update(cx, |state, cx| {
+                state.set_value(owned, window, cx);
             });
         }
-        self.base_url_input.update(cx, |input, cx| {
-            input.set_value(settings.grok_base_url.clone(), window, cx);
-        });
-        self.grok_model_input.update(cx, |input, cx| {
-            input.set_value(settings.grok_model.clone(), window, cx);
-        });
-        cx.notify();
     }
 
     pub fn sync_catalog(
@@ -930,10 +975,12 @@ impl SettingsView {
                 version,
                 release_url,
                 asset_url,
+                asset_sha256,
                 ..
             } => {
                 let rel_url = release_url.clone();
-                let has_asset = asset_url.is_some();
+                let can_auto_install = asset_url.is_some() && asset_sha256.is_some();
+                let missing_sha = asset_url.is_some() && asset_sha256.is_none();
                 div()
                     .h_flex()
                     .items_center()
@@ -945,14 +992,20 @@ impl SettingsView {
                             .text_xs()
                             .font_semibold()
                             .text_color(theme.primary)
-                            .child(format!("发现新版本 v{version}（当前 v{SHORT_VERSION}）")),
+                            .child(if missing_sha {
+                                format!(
+                                    "发现新版本 v{version}（缺少 SHA-256 校验值，请手动下载）"
+                                )
+                            } else {
+                                format!("发现新版本 v{version}（当前 v{SHORT_VERSION}）")
+                            }),
                     )
                     .child(
                         div()
                             .h_flex()
                             .items_center()
                             .gap_1p5()
-                            .when(has_asset, |el| {
+                            .when(can_auto_install, |el| {
                                 el.child(
                                     Button::new("btn-download-update")
                                         .xsmall()

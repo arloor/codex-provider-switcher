@@ -31,7 +31,7 @@ mod platform {
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
             if handle.is_null() {
-                return Some(SingleInstanceGuard(std::ptr::null_mut()));
+                return None;
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);

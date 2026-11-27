@@ -22,16 +22,6 @@ pub fn set_user_env(key: &str, value: &str) -> Result<()> {
 
     let trimmed = value.trim();
     platform::set_user_env(key, trimmed)?;
-
-    // Also update current process environment so child processes inherit immediately.
-    // SAFETY: called from UI/action handler in controlled flow without concurrent env iteration.
-    unsafe {
-        if trimmed.is_empty() {
-            std::env::remove_var(key);
-        } else {
-            std::env::set_var(key, trimmed);
-        }
-    }
     Ok(())
 }
 
@@ -99,8 +89,6 @@ mod platform {
     use std::process::Command;
 
     const ENV_AGENT_LABEL: &str = "com.arloor.codex-provider-switcher.env";
-    const BLOCK_START: &str = "# >>> codex-provider-switcher >>>";
-    const BLOCK_END: &str = "# <<< codex-provider-switcher <<<";
 
     fn launch_agent_path() -> PathBuf {
         dirs::home_dir()
@@ -186,42 +174,23 @@ mod platform {
         }
 
         // 3. Also maintain a managed block in ~/.zprofile for terminal Codex CLI sessions
-        let _ = update_zprofile_block(key, value);
+        update_zprofile_block(key, value)?;
         Ok(())
     }
 
     fn update_zprofile_block(key: &str, value: &str) -> Result<()> {
         let path = zprofile_path();
-        let existing = fs::read_to_string(&path).unwrap_or_default();
-        let mut lines = Vec::new();
-        let mut inside = false;
-        for line in existing.lines() {
-            if line.trim() == BLOCK_START {
-                inside = true;
-                continue;
+        let existing = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("读取 {} 失败", path.display()));
             }
-            if line.trim() == BLOCK_END {
-                inside = false;
-                continue;
-            }
-            if !inside {
-                lines.push(line.to_string());
-            }
-        }
-        if !value.is_empty() {
-            let escaped = value.replace('\'', "'\\''");
-            if !lines.is_empty() && !lines.last().unwrap().is_empty() {
-                lines.push(String::new());
-            }
-            lines.push(BLOCK_START.to_string());
-            lines.push(format!("export {key}='{escaped}'"));
-            lines.push(BLOCK_END.to_string());
-        }
-        let mut out = lines.join("\n");
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        fs::write(&path, out)?;
+        };
+        let out = super::rewrite_zprofile_content(&existing, key, value)?;
+        crate::settings::write_string_atomic(&path, &out)
+            .with_context(|| format!("写入 {} 失败", path.display()))?;
         Ok(())
     }
 
@@ -245,5 +214,81 @@ mod platform {
 
     pub fn set_user_env(_key: &str, _value: &str) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const ZPROFILE_BLOCK_START: &str = "# >>> codex-provider-switcher >>>";
+#[cfg(any(target_os = "macos", test))]
+const ZPROFILE_BLOCK_END: &str = "# <<< codex-provider-switcher <<<";
+
+#[cfg(any(target_os = "macos", test))]
+fn rewrite_zprofile_content(existing: &str, key: &str, value: &str) -> Result<String> {
+    let raw_lines: Vec<&str> = existing.lines().collect();
+    let start_indices: Vec<usize> = raw_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| (l.trim() == ZPROFILE_BLOCK_START).then_some(i))
+        .collect();
+    let end_indices: Vec<usize> = raw_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| (l.trim() == ZPROFILE_BLOCK_END).then_some(i))
+        .collect();
+
+    let mut lines: Vec<String> = match (start_indices.as_slice(), end_indices.as_slice()) {
+        ([], []) => raw_lines.iter().map(|s| (*s).to_string()).collect(),
+        ([start], [end]) if start < end => raw_lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !(*start..=*end).contains(i))
+            .map(|(_, s)| (*s).to_string())
+            .collect(),
+        _ => {
+            anyhow::bail!(
+                "~/.zprofile 中的 codex-provider-switcher 托管标记块不成对或顺序异常，为避免破坏原有配置已中止写入"
+            );
+        }
+    };
+
+    while !start_indices.is_empty() && lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+
+    if !value.is_empty() {
+        let escaped = value.replace('\'', "'\\''");
+        if !lines.is_empty() && !lines.last().unwrap().is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(ZPROFILE_BLOCK_START.to_string());
+        lines.push(format!("export {key}='{escaped}'"));
+        lines.push(ZPROFILE_BLOCK_END.to_string());
+    }
+    let mut out = lines.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrite_zprofile_rejects_unclosed_block_without_truncating() {
+        let broken = "export PATH=\"/opt/homebrew/bin:$PATH\"\n# >>> codex-provider-switcher >>>\nexport GROK_GATEWAY_API_KEY='old'\nexport IMPORTANT_USER_VAR=1\n";
+        let err = rewrite_zprofile_content(broken, "GROK_GATEWAY_API_KEY", "new").unwrap_err();
+        assert!(err.to_string().contains("不成对"));
+    }
+
+    #[test]
+    fn rewrite_zprofile_replaces_paired_block_and_preserves_surrounding_lines() {
+        let existing = "export A=1\n\n# >>> codex-provider-switcher >>>\nexport GROK_GATEWAY_API_KEY='old'\n# <<< codex-provider-switcher <<<\nexport B=2\n";
+        let updated = rewrite_zprofile_content(existing, "GROK_GATEWAY_API_KEY", "new'key").unwrap();
+        assert!(updated.contains("export A=1"));
+        assert!(updated.contains("export B=2"));
+        assert!(updated.contains("export GROK_GATEWAY_API_KEY='new'\\''key'"));
+        assert!(!updated.contains("'old'"));
     }
 }

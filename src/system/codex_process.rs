@@ -50,11 +50,14 @@ $installLoc = if ($pkg) { $pkg.InstallLocation } else { '' }
 
 function Get-CodexDesktopProcs {
     Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-        $_.ExecutablePath -and (
-            ($_.ExecutablePath -like '*OpenAI.Codex_*') -or
-            ($_.ExecutablePath -like '*OpenAI.CodexPrimaryRuntime*') -or
-            ($_.Name -ieq 'Codex.exe')
-        ) -and ($_.Name -inotlike '*codex-provider-switcher*')
+        $exe = $_.ExecutablePath
+        $exe -and ($_.Name -inotlike '*codex-provider-switcher*') -and (
+            ($exe -like '*OpenAI.Codex_*') -or
+            ($exe -like '*OpenAI.CodexPrimaryRuntime*') -or
+            ($installLoc -and ($exe -like ($installLoc.TrimEnd('\') + '\*'))) -or
+            ($exe -like '*\Programs\Codex\Codex.exe') -or
+            ($exe -like '*\OpenAI\Codex\Codex.exe')
+        )
     }
 }
 
@@ -84,14 +87,17 @@ if ($stoppedCount -gt 0) {
     }
 }
 
+$remainingCount = @(Get-CodexDesktopProcs).Count
 Write-Output "PFN=$pfn"
 Write-Output "LOC=$installLoc"
 Write-Output "STOPPED=$stoppedCount"
+Write-Output "REMAINING=$remainingCount"
 "#;
         let out = run_pwsh(stop_and_discover)?;
         let mut pfn = String::new();
         let mut install_loc = String::new();
         let mut stopped = 0usize;
+        let mut remaining = 0usize;
         for line in out.lines() {
             if let Some(v) = line.strip_prefix("PFN=") {
                 pfn = v.trim().to_string();
@@ -99,8 +105,15 @@ Write-Output "STOPPED=$stoppedCount"
                 install_loc = v.trim().to_string();
             } else if let Some(v) = line.strip_prefix("STOPPED=") {
                 stopped = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("REMAINING=") {
+                remaining = v.trim().parse().unwrap_or(0);
             }
         }
+
+        ensure!(
+            remaining == 0,
+            "仍有 {remaining} 个 Codex 桌面进程未能退出，已取消自动重启，请手动关闭 Codex 后重试"
+        );
 
         // 2. Relaunch Codex Desktop via Shell AppsFolder (MSIX) so Explorer spawns it with fresh user env
         if !pfn.is_empty() {

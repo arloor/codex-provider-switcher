@@ -82,18 +82,7 @@ pub fn save_codex_catalog(catalog_path: &Path, catalog: &GrokCatalog) -> Result<
     let Some(json_str) = catalog.codex_catalog_json.as_deref() else {
         return Ok(false);
     };
-    if let Some(parent) = catalog_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建模型目录缓存目录失败: {}", parent.display()))?;
-    }
-    let tmp = catalog_path.with_extension("json.switcher.tmp");
-    fs::write(&tmp, json_str)
-        .with_context(|| format!("写入临时模型目录失败: {}", tmp.display()))?;
-    fs::rename(&tmp, catalog_path)
-        .or_else(|_| {
-            fs::copy(&tmp, catalog_path)?;
-            fs::remove_file(&tmp)
-        })
+    crate::settings::write_string_atomic(catalog_path, json_str)
         .with_context(|| format!("保存 Grok 模型目录失败: {}", catalog_path.display()))?;
     Ok(true)
 }

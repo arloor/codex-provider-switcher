@@ -339,16 +339,18 @@ pub fn apply_provider_switch(
     if target == BUILTIN_OPENAI_ID || target.is_empty() {
         doc.remove("model_provider");
         doc.remove("model_catalog_json");
+        let current_is_grok = current_provider == GROK_PROVIDER_ID
+            || current_model
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().starts_with("grok"));
         let memory = settings.provider_memories.get(BUILTIN_OPENAI_ID);
         let next_model = memory
             .map(|m| m.model.clone())
-            .or_else(|| {
-                current_model.filter(|m| !m.to_ascii_lowercase().starts_with("grok"))
-            })
+            .or_else(|| (!current_is_grok).then_some(current_model).flatten())
             .unwrap_or_else(|| DEFAULT_OPENAI_MODEL.to_string());
         let next_effort = memory
             .map(|m| m.reasoning_effort.clone())
-            .or(current_effort)
+            .or_else(|| (!current_is_grok).then_some(current_effort).flatten())
             .unwrap_or_else(|| DEFAULT_OPENAI_REASONING_EFFORT.to_string());
         set_top_level_string(&mut doc, "model", &next_model);
         set_top_level_string(&mut doc, "model_reasoning_effort", &next_effort);
@@ -477,7 +479,14 @@ fn ensure_grok_provider_table(doc: &mut DocumentMut, settings: &AppSettings) {
 }
 
 fn set_top_level_string(doc: &mut DocumentMut, key: &str, val: &str) {
-    doc[key] = value(val);
+    if let Some(existing) = doc.get_mut(key).and_then(|item| item.as_value_mut()) {
+        let decor = existing.decor().clone();
+        let mut next = toml_edit::Value::from(val);
+        *next.decor_mut() = decor;
+        *existing = next;
+    } else {
+        doc[key] = value(val);
+    }
 }
 
 fn extract_commented_grok_model(raw: &str) -> Option<String> {
@@ -501,20 +510,8 @@ fn extract_commented_grok_model(raw: &str) -> Option<String> {
 }
 
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
-    }
-    let tmp = path.with_extension("toml.switcher.tmp");
-    fs::write(&tmp, content)
-        .with_context(|| format!("写入临时配置文件失败: {}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .or_else(|_| {
-            fs::copy(&tmp, path)?;
-            fs::remove_file(&tmp)
-        })
-        .with_context(|| format!("更新配置文件失败: {}", path.display()))?;
-    Ok(())
+    crate::settings::write_string_atomic(path, content)
+        .with_context(|| format!("更新配置文件失败: {}", path.display()))
 }
 
 #[cfg(test)]
@@ -679,5 +676,48 @@ trust_level = "trusted"
             snap_back_grok.active_reasoning_effort.as_deref(),
             Some("medium")
         );
+    }
+
+    #[test]
+    fn switch_from_grok_to_openai_without_memory_does_not_leak_grok_effort() {
+        let grok_only_config = r#"model = "grok-4.6"
+model_provider = "grok"
+model_reasoning_effort = "xhigh"
+
+[model_providers.grok]
+name = "SuperGrok Heavy"
+base_url = "https://grok.example.com/v1"
+env_key = "GROK_GATEWAY_API_KEY"
+wire_api = "responses"
+"#;
+        let mut settings = AppSettings::default();
+        assert!(!settings.provider_memories.contains_key(BUILTIN_OPENAI_ID));
+
+        let after_openai =
+            apply_provider_switch(grok_only_config, BUILTIN_OPENAI_ID, &mut settings, None)
+                .unwrap();
+        let snap = parse_snapshot(Path::new("config.toml"), &after_openai).unwrap();
+        assert_eq!(snap.active_provider, BUILTIN_OPENAI_ID);
+        assert_eq!(snap.active_model.as_deref(), Some(DEFAULT_OPENAI_MODEL));
+        assert_eq!(
+            snap.active_reasoning_effort.as_deref(),
+            Some(DEFAULT_OPENAI_REASONING_EFFORT)
+        );
+    }
+
+    #[test]
+    fn set_top_level_string_preserves_inline_comments() {
+        let raw = r#"# leading comment
+model = "gpt-6.2-astra" # keep model comment
+model_reasoning_effort = "medium" # keep effort comment
+"#;
+        let mut settings = AppSettings::default();
+        settings.grok_model = "grok-4.7".to_string();
+        settings.grok_reasoning_effort = "high".to_string();
+
+        let updated = apply_provider_switch(raw, GROK_PROVIDER_ID, &mut settings, None).unwrap();
+        assert!(updated.contains("# leading comment"));
+        assert!(updated.contains(r#"model = "grok-4.7" # keep model comment"#));
+        assert!(updated.contains(r#"model_reasoning_effort = "high" # keep effort comment"#));
     }
 }

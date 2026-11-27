@@ -38,6 +38,7 @@ enum AppEvent {
     Ui(UiCommand),
     ExternalConfigChanged,
     GrokCatalogFetched {
+        seq: u64,
         switch_after: bool,
         silent: bool,
         result: Result<GrokCatalog, String>,
@@ -49,7 +50,7 @@ enum AppEvent {
     },
     UpdateDownloaded {
         version: String,
-        result: Result<tempfile::TempPath, String>,
+        result: Result<PathBuf, String>,
     },
 }
 
@@ -60,6 +61,7 @@ struct AppController {
     settings: AppSettings,
     grok_catalog: GrokCatalog,
     catalog_loading: bool,
+    catalog_fetch_seq: u64,
     catalog_error: Option<String>,
     tray: TrayManager,
     _config_watcher: Option<system::config_watcher::ConfigWatcher>,
@@ -84,7 +86,7 @@ impl AppController {
         }
     }
 
-    fn sync_window(&mut self, cx: &mut App) {
+    fn sync_window(&mut self, force_reset_inputs: bool, cx: &mut App) {
         let Some((handle, entity)) = self.window.clone() else {
             return;
         };
@@ -96,7 +98,16 @@ impl AppController {
 
         let updated = handle.update(cx, |_, window, cx| {
             entity.update(cx, |view, cx| {
-                view.sync_state(snapshot, settings, env_val, busy, notice, window, cx);
+                view.sync_state(
+                    snapshot,
+                    settings,
+                    env_val,
+                    busy,
+                    notice,
+                    force_reset_inputs,
+                    window,
+                    cx,
+                );
             });
         });
         if updated.is_err() {
@@ -154,29 +165,7 @@ impl AppController {
     }
 
     fn sync_window_update_state(&mut self, state: UpdateState, cx: &mut App) {
-        self.update_state = match &state {
-            UpdateState::Idle => UpdateState::Idle,
-            UpdateState::Checking => UpdateState::Checking,
-            UpdateState::UpToDate(v) => UpdateState::UpToDate(v.clone()),
-            UpdateState::Available {
-                version,
-                release_url,
-                asset_name,
-                asset_url,
-                asset_size,
-                asset_sha256,
-            } => UpdateState::Available {
-                version: version.clone(),
-                release_url: release_url.clone(),
-                asset_name: asset_name.clone(),
-                asset_url: asset_url.clone(),
-                asset_size: *asset_size,
-                asset_sha256: asset_sha256.clone(),
-            },
-            UpdateState::Downloading(v) => UpdateState::Downloading(v.clone()),
-            UpdateState::Ready { version, .. } => UpdateState::UpToDate(version.clone()),
-            UpdateState::Failed(e) => UpdateState::Failed(e.clone()),
-        };
+        self.update_state = state.clone();
 
         let Some((handle, entity)) = self.window.clone() else {
             return;
@@ -191,32 +180,6 @@ impl AppController {
         }
     }
 
-    fn clone_update_state_for_view(&self) -> UpdateState {
-        match &self.update_state {
-            UpdateState::Idle => UpdateState::Idle,
-            UpdateState::Checking => UpdateState::Checking,
-            UpdateState::UpToDate(v) => UpdateState::UpToDate(v.clone()),
-            UpdateState::Available {
-                version,
-                release_url,
-                asset_name,
-                asset_url,
-                asset_size,
-                asset_sha256,
-            } => UpdateState::Available {
-                version: version.clone(),
-                release_url: release_url.clone(),
-                asset_name: asset_name.clone(),
-                asset_url: asset_url.clone(),
-                asset_size: *asset_size,
-                asset_sha256: asset_sha256.clone(),
-            },
-            UpdateState::Downloading(v) => UpdateState::Downloading(v.clone()),
-            UpdateState::Ready { version, .. } => UpdateState::UpToDate(version.clone()),
-            UpdateState::Failed(e) => UpdateState::Failed(e.clone()),
-        }
-    }
-
     fn trigger_catalog_fetch(
         &mut self,
         base_url: String,
@@ -225,6 +188,8 @@ impl AppController {
         silent: bool,
         cx: &mut App,
     ) {
+        self.catalog_fetch_seq = self.catalog_fetch_seq.wrapping_add(1);
+        let seq = self.catalog_fetch_seq;
         self.catalog_loading = true;
         if !silent {
             self.catalog_error = None;
@@ -237,6 +202,7 @@ impl AppController {
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AppEvent::GrokCatalogFetched {
+                seq,
                 switch_after,
                 silent,
                 result: res,
@@ -266,7 +232,7 @@ impl AppController {
                 window.activate_window();
             });
             if focused.is_ok() {
-                self.sync_window(cx);
+                self.sync_window(false, cx);
                 self.sync_window_catalog(cx);
                 return;
             }
@@ -291,7 +257,7 @@ impl AppController {
         let catalog = self.grok_catalog.clone();
         let catalog_loading = self.catalog_loading;
         let catalog_error = self.catalog_error.clone();
-        let update_state = self.clone_update_state_for_view();
+        let update_state = self.update_state.clone();
         let notice = self.last_notice.clone();
 
         let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiCommand>();
@@ -397,7 +363,12 @@ impl AppController {
         }
     }
 
-    fn finish_switch_provider(&mut self, target_provider: &str, cx: &mut App) {
+    fn finish_switch_provider(
+        &mut self,
+        target_provider: &str,
+        catalog_synced: bool,
+        cx: &mut App,
+    ) {
         let catalog_arg = if target_provider == GROK_PROVIDER_ID && self.grok_catalog_path.is_file()
         {
             Some(self.grok_catalog_path.as_path())
@@ -415,22 +386,37 @@ impl AppController {
                 self.snapshot = snap;
                 let _ = settings::save_settings(&self.settings);
                 let active_name = self.snapshot.active_display_name();
-                self.last_notice = Some(NoticeBanner {
-                    is_error: false,
-                    message: if target_provider == GROK_PROVIDER_ID && catalog_arg.is_some() {
+                let notice_msg = if target_provider == GROK_PROVIDER_ID {
+                    if catalog_synced && catalog_arg.is_some() {
                         format!("已切换至 {active_name}（已同步 Grok 模型目录并清理缓存）")
+                    } else if !catalog_synced && catalog_arg.is_some() {
+                        format!(
+                            "已切换至 {active_name}（同步最新模型目录失败，已使用本地缓存并清理模型缓存）"
+                        )
+                    } else if !catalog_synced && !self.settings.grok_base_url.trim().is_empty() {
+                        format!("已切换至 {active_name}（同步模型目录失败，已清理缓存）")
                     } else {
                         format!("已切换至 {active_name}（已清理模型缓存）")
-                    },
+                    }
+                } else {
+                    format!("已切换至 {active_name}（已清理模型缓存）")
+                };
+                self.last_notice = Some(NoticeBanner {
+                    is_error: false,
+                    message: notice_msg,
                 });
-                self.refresh_tray();
-                self.sync_window(cx);
 
                 if self.settings.restart_codex_on_switch {
+                    self.refresh_tray();
+                    self.sync_window(false, cx);
                     self.trigger_codex_restart(
                         format!("切换到 {active_name} 并重启 Codex"),
                         cx,
                     );
+                } else {
+                    self.busy_label = None;
+                    self.refresh_tray();
+                    self.sync_window(false, cx);
                 }
             }
             Err(err) => {
@@ -474,7 +460,7 @@ impl AppController {
             }
         }
 
-        self.finish_switch_provider(target_provider, cx);
+        self.finish_switch_provider(target_provider, false, cx);
     }
 
     fn handle_external_config_change(&mut self, cx: &mut App) {
@@ -517,7 +503,7 @@ impl AppController {
             ),
         });
         self.refresh_tray();
-        self.sync_window(cx);
+        self.sync_window(false, cx);
 
         if self.settings.grok_base_url != prev_base_url
             && !self.settings.grok_base_url.trim().is_empty()
@@ -635,12 +621,14 @@ impl AppController {
                                         "已保存 Grok 配置与系统环境变量".to_string()
                                     },
                                 });
-                                self.sync_window(cx);
+                                self.sync_window(true, cx);
                                 // Refresh catalog with potentially updated URL / API Key
-                                let url = self.settings.grok_base_url.clone();
-                                let key =
-                                    system::env_store::get_user_env(&self.settings.grok_env_key);
-                                self.trigger_catalog_fetch(url, key, false, true, cx);
+                                if !self.settings.grok_base_url.trim().is_empty() {
+                                    let url = self.settings.grok_base_url.clone();
+                                    let key =
+                                        system::env_store::get_user_env(&self.settings.grok_env_key);
+                                    self.trigger_catalog_fetch(url, key, false, true, cx);
+                                }
 
                                 if was_grok_active && self.settings.restart_codex_on_switch {
                                     self.trigger_codex_restart(
@@ -663,7 +651,7 @@ impl AppController {
                 UiCommand::SetRestartOnSwitch(enable) => {
                     self.settings.restart_codex_on_switch = enable;
                     let _ = settings::save_settings(&self.settings);
-                    self.sync_window(cx);
+                    self.sync_window(false, cx);
                 }
                 UiCommand::SetDarkMode(dark) => {
                     self.settings.dark_mode = dark;
@@ -678,7 +666,7 @@ impl AppController {
                             Theme::change(mode, Some(window), cx);
                         });
                     }
-                    self.sync_window(cx);
+                    self.sync_window(false, cx);
                 }
                 UiCommand::RestartCodex => {
                     self.trigger_codex_restart("正在重启 Codex".to_string(), cx);
@@ -695,10 +683,12 @@ impl AppController {
                             message: "已重新读取 ~/.codex/config.toml".to_string(),
                         });
                         self.refresh_tray();
-                        self.sync_window(cx);
-                        let url = self.settings.grok_base_url.clone();
-                        let key = system::env_store::get_user_env(&self.settings.grok_env_key);
-                        self.trigger_catalog_fetch(url, key, false, true, cx);
+                        self.sync_window(true, cx);
+                        if !self.settings.grok_base_url.trim().is_empty() {
+                            let url = self.settings.grok_base_url.clone();
+                            let key = system::env_store::get_user_env(&self.settings.grok_env_key);
+                            self.trigger_catalog_fetch(url, key, false, true, cx);
+                        }
                     }
                     Err(err) => {
                         self.last_notice = Some(NoticeBanner {
@@ -726,15 +716,27 @@ impl AppController {
                                 asset_name: Some(name),
                                 asset_url: Some(url),
                                 asset_size,
-                                asset_sha256,
+                                asset_sha256: Some(sha256),
                                 ..
                             } => (
                                 version.clone(),
                                 name.clone(),
                                 url.clone(),
                                 *asset_size,
-                                asset_sha256.clone(),
+                                sha256.clone(),
                             ),
+                            UpdateState::Available {
+                                asset_sha256: None, ..
+                            } => {
+                                self.sync_window_update_state(
+                                    UpdateState::Failed(
+                                        "发布缺少 SHA-256 校验值，请打开 Release 页面手动下载"
+                                            .to_string(),
+                                    ),
+                                    cx,
+                                );
+                                return;
+                            }
                             _ => return,
                         };
                     self.sync_window_update_state(UpdateState::Downloading(version.clone()), cx);
@@ -744,7 +746,7 @@ impl AppController {
                             &asset_name,
                             &asset_url,
                             asset_size,
-                            asset_sha256.as_deref(),
+                            &asset_sha256,
                         )
                         .await
                         .map_err(|e| format!("{e:#}"));
@@ -765,10 +767,19 @@ impl AppController {
                 }
             },
             AppEvent::GrokCatalogFetched {
+                seq,
                 switch_after,
                 silent,
                 result,
             } => {
+                if seq != self.catalog_fetch_seq {
+                    tracing::debug!(
+                        "忽略过期 Grok 模型目录响应 (seq={}, latest={})",
+                        seq,
+                        self.catalog_fetch_seq
+                    );
+                    return;
+                }
                 self.catalog_loading = false;
                 match result {
                     Ok(catalog) => {
@@ -793,7 +804,7 @@ impl AppController {
                         self.sync_window_catalog(cx);
 
                         if switch_after {
-                            self.finish_switch_provider(GROK_PROVIDER_ID, cx);
+                            self.finish_switch_provider(GROK_PROVIDER_ID, true, cx);
                         }
                     }
                     Err(err) => {
@@ -802,7 +813,7 @@ impl AppController {
                         self.sync_window_catalog(cx);
                         if switch_after {
                             // Still proceed with cached catalog file if available, or without model_catalog_json
-                            self.finish_switch_provider(GROK_PROVIDER_ID, cx);
+                            self.finish_switch_provider(GROK_PROVIDER_ID, false, cx);
                         } else if !silent {
                             self.last_notice = Some(NoticeBanner {
                                 is_error: true,
@@ -867,10 +878,13 @@ impl AppController {
                 }
             },
             AppEvent::UpdateDownloaded { version, result } => match result {
-                Ok(installer) => match updater::launch_installer(installer.as_ref()) {
+                Ok(installer_path) => match updater::launch_installer(&installer_path) {
                     Ok(()) => {
                         self.sync_window_update_state(
-                            UpdateState::Ready { version, installer },
+                            UpdateState::Ready {
+                                version,
+                                installer_path,
+                            },
                             cx,
                         );
                     }
@@ -910,7 +924,7 @@ impl AppController {
             }
         }
         self.refresh_tray();
-        self.sync_window(cx);
+        self.sync_window(false, cx);
     }
 }
 
@@ -984,6 +998,7 @@ fn main() {
         .init();
 
     tracing::info!("Starting codex-provider-switcher {}", version::LONG_VERSION);
+    updater::cleanup_stale_installers();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -1063,6 +1078,7 @@ fn main() {
                 settings: app_settings,
                 grok_catalog: cached_catalog,
                 catalog_loading: false,
+                catalog_fetch_seq: 0,
                 catalog_error: None,
                 tray,
                 _config_watcher: config_watcher,
@@ -1074,22 +1090,15 @@ fn main() {
                 event_tx: event_tx.clone(),
             }));
 
-            // Proactively discover Grok model catalog right after launch
+            // Proactively discover Grok model catalog only when base_url is explicitly configured
             if !startup_base_url.trim().is_empty() {
-                let catalog_tx = event_tx.clone();
-                tokio_rt().spawn(async move {
-                    let res = grok_catalog::fetch_grok_catalog(
-                        &startup_base_url,
-                        startup_api_key.as_deref(),
-                    )
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                    let _ = catalog_tx.send(AppEvent::GrokCatalogFetched {
-                        switch_after: false,
-                        silent: true,
-                        result: res,
-                    });
-                });
+                controller.borrow_mut().trigger_catalog_fetch(
+                    startup_base_url,
+                    startup_api_key,
+                    false,
+                    true,
+                    cx,
+                );
             }
 
             // Silent background update check shortly after launch

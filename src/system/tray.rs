@@ -148,7 +148,7 @@ fn build_menu(state: &TrayViewState) -> Result<Menu> {
         let item = CheckMenuItem::with_id(
             format!("{MENU_PREFIX_PROVIDER}{}", provider.id),
             label,
-            state.busy_label.is_none(),
+            state.busy_label.is_none() && !checked,
             checked,
             None,
         );
